@@ -4,11 +4,12 @@ import math
 import os
 import re
 import tempfile
+import zipfile
 from pathlib import Path
 
 import gradio as gr
 import pymupdf
-from PIL import Image
+from PIL import Image, ImageOps
 from pypdf import PdfReader, PdfWriter
 
 MM_TO_PT = 72.0 / 25.4
@@ -39,6 +40,20 @@ def format_size(num_bytes: int) -> str:
             return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
         size /= 1024
     return f"{num_bytes} B"
+
+
+def _natural_sort_key(path: str):
+    parts = re.split(r"(\d+)", Path(path).name.lower())
+    return [int(p) if p.isdigit() else p for p in parts]
+
+
+def _sanitize_filename(name: str, default: str, ext: str) -> str:
+    clean = re.sub(r"[^\w\-. ]+", "_", (name or "").strip())
+    if not clean:
+        clean = default
+    if not clean.lower().endswith(ext):
+        clean += ext
+    return clean
 
 
 # ---------------------------------------------------------------------------
@@ -373,43 +388,57 @@ def create_micro_xerox_pdf(
 
 
 # ---------------------------------------------------------------------------
-# PDF Merger Logic (with exact order control)
+# Shared Ordered File List Helpers (Used by Merge PDFs & Images → PDF)
 # ---------------------------------------------------------------------------
 
 
-def _build_order_ui(file_list: list[str], selected_idx: int = 0):
+def _build_order_ui(
+    file_list: list[str],
+    selected_idx: int = 0,
+    empty_msg: str = "Upload files to set their order.",
+    item_label: str = "file",
+):
     if not file_list:
-        return (
-            gr.update(choices=[], value=None, visible=False),
-            "Upload 2 or more PDF files to set their exact merge order.",
-        )
+        return gr.update(choices=[], value=None, visible=False), empty_msg
 
     total_bytes = sum(os.path.getsize(p) for p in file_list if os.path.exists(p))
     choices = [(f"{i + 1}. {Path(p).name}", str(i)) for i, p in enumerate(file_list)]
     clamped = max(0, min(selected_idx, len(file_list) - 1))
-    summary = f"**{len(file_list)} PDF(s) queued** · {format_size(total_bytes)} total. Select a file to move or remove it."
+    summary = (
+        f"**{len(file_list)} {item_label}(s) queued** · {format_size(total_bytes)} total. "
+        "Select a file to move or remove it."
+    )
     return gr.update(choices=choices, value=str(clamped), visible=True), summary
 
 
-def sync_merge_files(uploaded_files, current_order):
+def _sync_ordered_files(
+    uploaded_files,
+    current_order,
+    empty_msg: str,
+    item_label: str,
+    auto_sort_initial: bool = False,
+):
     uploaded = uploaded_files or []
     existing = current_order or []
 
-    uploaded_set = set(uploaded)
-    new_order = [p for p in existing if p in uploaded_set]
-    existing_set = set(new_order)
-    for p in uploaded:
-        if p not in existing_set:
-            new_order.append(p)
+    if auto_sort_initial and not existing and uploaded:
+        new_order = sorted(uploaded, key=_natural_sort_key)
+    else:
+        uploaded_set = set(uploaded)
+        new_order = [p for p in existing if p in uploaded_set]
+        existing_set = set(new_order)
+        for p in uploaded:
+            if p not in existing_set:
+                new_order.append(p)
 
-    radio_update, summary = _build_order_ui(new_order, 0)
+    radio_update, summary = _build_order_ui(new_order, 0, empty_msg, item_label)
     return new_order, radio_update, summary
 
 
-def move_merge_file(current_order, selected_value, delta: int):
+def _move_ordered_file(current_order, selected_value, delta: int, empty_msg: str, item_label: str):
     files = list(current_order or [])
     if not files or selected_value is None:
-        radio_update, summary = _build_order_ui(files)
+        radio_update, summary = _build_order_ui(files, 0, empty_msg, item_label)
         return files, radio_update, summary
 
     idx = int(selected_value)
@@ -418,28 +447,35 @@ def move_merge_file(current_order, selected_value, delta: int):
         files[idx], files[new_idx] = files[new_idx], files[idx]
         idx = new_idx
 
-    radio_update, summary = _build_order_ui(files, idx)
+    radio_update, summary = _build_order_ui(files, idx, empty_msg, item_label)
     return files, radio_update, summary
 
 
-def remove_merge_file(current_order, selected_value):
+def _remove_ordered_file(current_order, selected_value, empty_msg: str, item_label: str):
     files = list(current_order or [])
     if not files or selected_value is None:
-        radio_update, summary = _build_order_ui(files)
+        radio_update, summary = _build_order_ui(files, 0, empty_msg, item_label)
         return files, radio_update, summary
 
     idx = int(selected_value)
     if 0 <= idx < len(files):
         files.pop(idx)
 
-    radio_update, summary = _build_order_ui(files, max(0, idx - 1))
+    radio_update, summary = _build_order_ui(files, max(0, idx - 1), empty_msg, item_label)
     return files, radio_update, summary
 
 
-def sort_merge_files_az(current_order):
-    files = sorted(list(current_order or []), key=lambda p: Path(p).name.lower())
-    radio_update, summary = _build_order_ui(files, 0)
+def _sort_ordered_files_az(current_order, empty_msg: str, item_label: str):
+    files = sorted(list(current_order or []), key=_natural_sort_key)
+    radio_update, summary = _build_order_ui(files, 0, empty_msg, item_label)
     return files, radio_update, summary
+
+
+# ---------------------------------------------------------------------------
+# PDF Merger Logic
+# ---------------------------------------------------------------------------
+
+MERGE_EMPTY_MSG = "Upload 2 or more PDF files to set their exact merge order."
 
 
 def merge_pdfs(ordered_files, output_name):
@@ -447,12 +483,7 @@ def merge_pdfs(ordered_files, output_name):
     if len(files) < 2:
         raise gr.Error("Please upload at least 2 PDF files to merge.")
 
-    clean_name = re.sub(r"[^\w\-. ]+", "_", (output_name or "").strip())
-    if not clean_name:
-        clean_name = "merged.pdf"
-    if not clean_name.lower().endswith(".pdf"):
-        clean_name += ".pdf"
-
+    clean_name = _sanitize_filename(output_name, "merged.pdf", ".pdf")
     merger = PdfWriter()
     total_pages = 0
 
@@ -482,10 +513,85 @@ def merge_pdfs(ordered_files, output_name):
     return out_path, status, gr.update(interactive=True)
 
 
-def send_merged_to_microxerox(merged_path):
-    if not merged_path:
-        raise gr.Error("Merge your PDFs first.")
-    return merged_path, gr.update(selected="microxerox")
+def send_pdf_to_microxerox(pdf_path):
+    if not pdf_path:
+        raise gr.Error("Generate a PDF first.")
+    return pdf_path, gr.update(selected="microxerox")
+
+
+# ---------------------------------------------------------------------------
+# Images <-> PDF Logic (Tab 3)
+# ---------------------------------------------------------------------------
+
+IMG_EMPTY_MSG = "Upload images to convert them into a single PDF (sorted naturally by filename)."
+
+
+def convert_images_to_pdf(ordered_images, output_name):
+    files = ordered_images or []
+    if not files:
+        raise gr.Error("Please upload at least 1 image.")
+
+    clean_name = _sanitize_filename(output_name, "combined_images.pdf", ".pdf")
+    out_dir = tempfile.mkdtemp(prefix="img2pdf_")
+    out_path = os.path.join(out_dir, clean_name)
+
+    images = []
+    try:
+        for filepath in files:
+            with Image.open(filepath) as img:
+                img = ImageOps.exif_transpose(img)
+                images.append(img.convert("RGB"))
+
+        images[0].save(out_path, save_all=True, append_images=images[1:])
+    except Exception as e:
+        raise gr.Error(f"Error converting images to PDF: {e}")
+    finally:
+        for img in images:
+            img.close()
+
+    out_size = format_size(os.path.getsize(out_path))
+    status = (
+        f"Ready! Combined **{len(files)} image(s)** into "
+        f"**{clean_name}** ({out_size})."
+    )
+    gc.collect()
+    return out_path, status, gr.update(interactive=True)
+
+
+def convert_pdf_to_images_zip(pdf_path, dpi, img_format, zip_filename):
+    if not pdf_path:
+        raise gr.Error("Please upload a PDF first.")
+
+    clean_name = _sanitize_filename(zip_filename, "pdf_pages.zip", ".zip")
+    ext = "png" if img_format == "PNG" else "jpg"
+
+    out_dir = tempfile.mkdtemp(prefix="pdf2img_")
+    zip_path = os.path.join(out_dir, clean_name)
+
+    with pymupdf.open(pdf_path) as doc:
+        if doc.needs_pass:
+            raise gr.Error("This PDF is password-protected.")
+
+        total_pages = len(doc)
+        if total_pages == 0:
+            raise gr.Error("This PDF contains no pages.")
+
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for i, page in enumerate(doc, start=1):
+                pix = page.get_pixmap(dpi=int(dpi), alpha=False)
+                img_name = f"page_{i:03d}.{ext}"
+                img_path = os.path.join(out_dir, img_name)
+                pix.save(img_path)
+                zf.write(img_path, img_name)
+                os.remove(img_path)
+
+    out_size = format_size(os.path.getsize(zip_path))
+    status = (
+        f"Ready! Converted **{total_pages} page(s)** to {img_format} at {int(dpi)} DPI "
+        f"into **{clean_name}** ({out_size})."
+    )
+    gc.collect()
+    return zip_path, status
 
 
 # ---------------------------------------------------------------------------
@@ -500,7 +606,7 @@ theme = gr.themes.Soft(primary_hue="blue", neutral_hue="slate")
 
 use_launch_theme = "theme" in inspect.signature(gr.Blocks.launch).parameters
 blocks_kwargs = {
-    "title": "MicroXerox & PDF Merger",
+    "title": "MicroXerox, PDF Merger & Image Converter",
     "delete_cache": (1800, 1800),
 }
 if not use_launch_theme:
@@ -508,8 +614,9 @@ if not use_launch_theme:
 
 with gr.Blocks(**blocks_kwargs) as demo:
     gr.Markdown(
-        "# MicroXerox & PDF Merger Toolkit\n"
-        "Merge multiple PDFs in any exact order, or arrange 2–16 pages per sheet for mini printing."
+        "# MicroXerox & PDF Toolkit\n"
+        "Arrange 2–16 pages per sheet for mini printing, merge PDFs in exact order, "
+        "or convert between images and PDF."
     )
 
     with gr.Tabs() as main_tabs:
@@ -617,9 +724,7 @@ with gr.Blocks(**blocks_kwargs) as demo:
                         file_types=[".pdf"],
                         type="filepath",
                     )
-                    merge_order_info = gr.Markdown(
-                        "Upload 2 or more PDF files to set their exact merge order."
-                    )
+                    merge_order_info = gr.Markdown(MERGE_EMPTY_MSG)
                     merge_order_radio = gr.Radio(
                         choices=[],
                         label="Merge order (top to bottom)",
@@ -645,6 +750,78 @@ with gr.Blocks(**blocks_kwargs) as demo:
                         variant="secondary",
                         interactive=False,
                     )
+
+        # ---- TAB 3: IMAGES <-> PDF ----
+        with gr.Tab("Images ↔ PDF", id="img_pdf"):
+            img_state = gr.State([])
+
+            with gr.Row(equal_height=False):
+                # Left column: Images -> PDF
+                with gr.Column(scale=5):
+                    gr.Markdown("### Images → PDF")
+                    img_upload = gr.File(
+                        label="Upload images",
+                        file_count="multiple",
+                        file_types=[".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"],
+                        type="filepath",
+                    )
+                    img_order_info = gr.Markdown(IMG_EMPTY_MSG)
+                    img_order_radio = gr.Radio(
+                        choices=[],
+                        label="Page order (top to bottom)",
+                        visible=False,
+                    )
+                    with gr.Row():
+                        img_up_btn = gr.Button("Move Up", size="sm")
+                        img_down_btn = gr.Button("Move Down", size="sm")
+                        img_sort_btn = gr.Button("Sort A–Z", size="sm")
+                        img_remove_btn = gr.Button("Remove", variant="stop", size="sm")
+
+                    img_pdf_filename = gr.Textbox(
+                        label="Output PDF filename",
+                        value="combined_images.pdf",
+                        placeholder="combined_images.pdf",
+                    )
+                    img_to_pdf_btn = gr.Button("Convert Images to PDF", variant="primary", size="lg")
+                    img_to_pdf_status = gr.Markdown("")
+                    img_to_pdf_output = gr.File(label="Download PDF", interactive=False)
+                    send_img_pdf_to_micro_btn = gr.Button(
+                        "Send PDF to MicroXerox",
+                        variant="secondary",
+                        interactive=False,
+                    )
+
+                # Right column: PDF -> Images (ZIP)
+                with gr.Column(scale=5):
+                    gr.Markdown("### PDF → Images (ZIP)")
+                    pdf2img_input = gr.File(
+                        label="Upload a PDF",
+                        file_types=[".pdf"],
+                        type="filepath",
+                    )
+                    pdf2img_dpi = gr.Slider(
+                        minimum=72,
+                        maximum=300,
+                        value=200,
+                        step=10,
+                        label="Image resolution (DPI)",
+                        info="Higher DPI = sharper images and larger ZIP file.",
+                    )
+                    pdf2img_format = gr.Radio(
+                        choices=["PNG", "JPG"],
+                        value="PNG",
+                        label="Image format",
+                    )
+                    pdf2img_filename = gr.Textbox(
+                        label="Output ZIP filename",
+                        value="pdf_pages.zip",
+                        placeholder="pdf_pages.zip",
+                    )
+                    pdf_to_img_btn = gr.Button(
+                        "Convert PDF to Images (ZIP)", variant="primary", size="lg"
+                    )
+                    pdf_to_img_status = gr.Markdown("")
+                    pdf_to_img_output = gr.File(label="Download Images ZIP", interactive=False)
 
     # ---- MicroXerox Events ----
     layout_controls = [
@@ -703,31 +880,31 @@ with gr.Blocks(**blocks_kwargs) as demo:
 
     # ---- Merge Events ----
     merge_upload.change(
-        fn=sync_merge_files,
+        fn=lambda up, cur: _sync_ordered_files(up, cur, MERGE_EMPTY_MSG, "PDF"),
         inputs=[merge_upload, merge_state],
         outputs=[merge_state, merge_order_radio, merge_order_info],
     )
 
     up_btn.click(
-        fn=lambda files, sel: move_merge_file(files, sel, -1),
+        fn=lambda files, sel: _move_ordered_file(files, sel, -1, MERGE_EMPTY_MSG, "PDF"),
         inputs=[merge_state, merge_order_radio],
         outputs=[merge_state, merge_order_radio, merge_order_info],
     )
 
     down_btn.click(
-        fn=lambda files, sel: move_merge_file(files, sel, 1),
+        fn=lambda files, sel: _move_ordered_file(files, sel, 1, MERGE_EMPTY_MSG, "PDF"),
         inputs=[merge_state, merge_order_radio],
         outputs=[merge_state, merge_order_radio, merge_order_info],
     )
 
     sort_btn.click(
-        fn=sort_merge_files_az,
+        fn=lambda files: _sort_ordered_files_az(files, MERGE_EMPTY_MSG, "PDF"),
         inputs=[merge_state],
         outputs=[merge_state, merge_order_radio, merge_order_info],
     )
 
     remove_btn.click(
-        fn=remove_merge_file,
+        fn=lambda files, sel: _remove_ordered_file(files, sel, MERGE_EMPTY_MSG, "PDF"),
         inputs=[merge_state, merge_order_radio],
         outputs=[merge_state, merge_order_radio, merge_order_info],
     )
@@ -740,9 +917,62 @@ with gr.Blocks(**blocks_kwargs) as demo:
     )
 
     send_to_micro_btn.click(
-        fn=send_merged_to_microxerox,
+        fn=send_pdf_to_microxerox,
         inputs=[merge_output],
         outputs=[pdf_input, main_tabs],
+    )
+
+    # ---- Tab 3: Images <-> PDF Events ----
+    img_upload.change(
+        fn=lambda up, cur: _sync_ordered_files(
+            up, cur, IMG_EMPTY_MSG, "image", auto_sort_initial=True
+        ),
+        inputs=[img_upload, img_state],
+        outputs=[img_state, img_order_radio, img_order_info],
+    )
+
+    img_up_btn.click(
+        fn=lambda files, sel: _move_ordered_file(files, sel, -1, IMG_EMPTY_MSG, "image"),
+        inputs=[img_state, img_order_radio],
+        outputs=[img_state, img_order_radio, img_order_info],
+    )
+
+    img_down_btn.click(
+        fn=lambda files, sel: _move_ordered_file(files, sel, 1, IMG_EMPTY_MSG, "image"),
+        inputs=[img_state, img_order_radio],
+        outputs=[img_state, img_order_radio, img_order_info],
+    )
+
+    img_sort_btn.click(
+        fn=lambda files: _sort_ordered_files_az(files, IMG_EMPTY_MSG, "image"),
+        inputs=[img_state],
+        outputs=[img_state, img_order_radio, img_order_info],
+    )
+
+    img_remove_btn.click(
+        fn=lambda files, sel: _remove_ordered_file(files, sel, IMG_EMPTY_MSG, "image"),
+        inputs=[img_state, img_order_radio],
+        outputs=[img_state, img_order_radio, img_order_info],
+    )
+
+    img_to_pdf_btn.click(
+        fn=convert_images_to_pdf,
+        inputs=[img_state, img_pdf_filename],
+        outputs=[img_to_pdf_output, img_to_pdf_status, send_img_pdf_to_micro_btn],
+        concurrency_id="pdf_cpu",
+    )
+
+    send_img_pdf_to_micro_btn.click(
+        fn=send_pdf_to_microxerox,
+        inputs=[img_to_pdf_output],
+        outputs=[pdf_input, main_tabs],
+    )
+
+    pdf_to_img_btn.click(
+        fn=convert_pdf_to_images_zip,
+        inputs=[pdf2img_input, pdf2img_dpi, pdf2img_format, pdf2img_filename],
+        outputs=[pdf_to_img_output, pdf_to_img_status],
+        concurrency_id="pdf_cpu",
     )
 
 if __name__ == "__main__":
